@@ -147,3 +147,23 @@ class ApiClient:
     def update_keys(self, payload: dict) -> None:
         resp = self.session.put(self._url("/settings/keys"), json=payload, timeout=self.timeout)
         resp.raise_for_status()
+
+    def set_label(self, analysis_id: int, analyst_label: str | None) -> dict:
+        """PATCH /analyses/{id}/label — set or clear the analyst label.
+
+        Pass analyst_label=None to clear an existing label.
+        Returns the updated EmailSummary dict.
+        """
+        resp = self.session.patch(
+            self._url(f"/analyses/{analysis_id}/label"),
+            json={"analyst_label": analyst_label},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def get_label_metrics(self) -> dict:
+        """GET /analyses/metrics/labels — return confusion-matrix metrics."""
+        resp = self.session.get(self._url("/analyses/metrics/labels"), timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.json()

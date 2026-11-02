@@ -485,6 +485,10 @@ class ReportPage(QWidget):
     downloadRequested  = Signal(int)
     deleteRequested    = Signal(int)
     reEnrichRequested  = Signal(int)
+    # Emitted when the analyst clicks a label button (label is None to clear)
+    labelChangeRequested = Signal(int, object)   # analysis_id, label_str_or_None
+    # Emitted to refresh the stats panel
+    labelMetricsRequested = Signal()
     # Emitted by the ← Back button and on delete — main_window switches to upload page
     backRequested      = Signal()
 
@@ -722,6 +726,70 @@ class ReportPage(QWidget):
         )
         right_lyt.addWidget(sha_hdr)
         right_lyt.addWidget(self._sha256_lbl)
+
+        # ── Analyst label section ─────────────────────────────────────────
+        lbl_div = QFrame()
+        lbl_div.setFrameShape(QFrame.Shape.HLine)
+        lbl_div.setObjectName("MetaDivider")
+        lbl_div.setFixedHeight(1)
+        right_lyt.addWidget(lbl_div)
+
+        lbl_hdr = QLabel("Analyst Label")
+        lbl_hdr.setObjectName("MetaSectionHeader")
+        right_lyt.addWidget(lbl_hdr)
+
+        # Current label display
+        self._current_label_lbl = QLabel("Not labeled")
+        self._current_label_lbl.setObjectName("AnalystLabelValue")
+        self._current_label_lbl.setWordWrap(False)
+        self._current_label_lbl.setStyleSheet(
+            "font-size: 11px; font-weight: 600; background: transparent; border: none;"
+        )
+        right_lyt.addWidget(self._current_label_lbl)
+
+        # Three label buttons + Clear — arranged in a 2×2 grid
+        self._btn_lbl_phishing  = QPushButton("Phishing")
+        self._btn_lbl_spam      = QPushButton("Spam/Mktg")
+        self._btn_lbl_legit     = QPushButton("Legitimate")
+        self._btn_lbl_clear     = QPushButton("Clear")
+
+        for _btn in (self._btn_lbl_phishing, self._btn_lbl_spam,
+                     self._btn_lbl_legit, self._btn_lbl_clear):
+            _btn.setFixedHeight(26)
+            _btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            _btn.setAutoFillBackground(False)
+
+        self._btn_lbl_phishing.setObjectName("LabelBtnPhishing")
+        self._btn_lbl_spam.setObjectName("LabelBtnSpam")
+        self._btn_lbl_legit.setObjectName("LabelBtnLegit")
+        self._btn_lbl_clear.setObjectName("LabelBtnClear")
+
+        lbl_row1 = QHBoxLayout()
+        lbl_row1.setSpacing(4)
+        lbl_row1.addWidget(self._btn_lbl_phishing)
+        lbl_row1.addWidget(self._btn_lbl_spam)
+
+        lbl_row2 = QHBoxLayout()
+        lbl_row2.setSpacing(4)
+        lbl_row2.addWidget(self._btn_lbl_legit)
+        lbl_row2.addWidget(self._btn_lbl_clear)
+
+        right_lyt.addLayout(lbl_row1)
+        right_lyt.addLayout(lbl_row2)
+
+        # Wire label buttons
+        self._btn_lbl_phishing.clicked.connect(
+            lambda: self._emit_label("phishing")
+        )
+        self._btn_lbl_spam.clicked.connect(
+            lambda: self._emit_label("spam_marketing")
+        )
+        self._btn_lbl_legit.clicked.connect(
+            lambda: self._emit_label("legitimate")
+        )
+        self._btn_lbl_clear.clicked.connect(
+            lambda: self._emit_label(None)
+        )
 
         right_lyt.addStretch(1)
 
@@ -1088,9 +1156,16 @@ class ReportPage(QWidget):
         self._card_pipeline.add_widget(self._pipeline_card_widget)
         self._card_pipeline.hide()
 
+        # Analyst labeling stats card — shown when labeled analyses exist.
+        # Hidden by default; populated by update_label_stats().
+        self._card_label_stats = Card("Label Statistics")
+        self._lbl_label_stats = body_label()
+        self._card_label_stats.add_widget(self._lbl_label_stats)
+        self._card_label_stats.hide()
+
         for w in (self._card_summary, self._card_auth, self._card_reasons,
                   self._card_lures, self._card_urgency, self._card_behavioral,
-                  self._card_bec, self._card_pipeline):
+                  self._card_bec, self._card_pipeline, self._card_label_stats):
             _insert(ov_lyt, w)
 
         # Headers
@@ -1176,6 +1251,88 @@ class ReportPage(QWidget):
     def _emit_delete(self) -> None:
         if self._analysis_id is not None:
             self.deleteRequested.emit(self._analysis_id)
+
+    def _emit_label(self, label: str | None) -> None:
+        """Emit labelChangeRequested for the currently displayed analysis."""
+        if self._analysis_id is not None:
+            self.labelChangeRequested.emit(self._analysis_id, label)
+
+    def update_label(self, analyst_label: str | None) -> None:
+        """Refresh the label display and button highlight in the right panel.
+
+        Called by report_controller after a successful PATCH /label response.
+        analyst_label is the raw string value ("phishing", "spam_marketing",
+        "legitimate") or None (cleared).
+        """
+        _LABEL_TEXT = {
+            "phishing":       "Labeled: Phishing",
+            "spam_marketing": "Labeled: Spam/Marketing",
+            "legitimate":     "Labeled: Legitimate",
+            None:             "Not labeled",
+        }
+        _LABEL_STYLE = {
+            "phishing":       "color: #C2493D; font-size: 11px; font-weight: 700; background: transparent; border: none;",
+            "spam_marketing": "color: #D4A24C; font-size: 11px; font-weight: 700; background: transparent; border: none;",
+            "legitimate":     "color: #2D7A4F; font-size: 11px; font-weight: 700; background: transparent; border: none;",
+            None:             "font-size: 11px; font-weight: 600; background: transparent; border: none;",
+        }
+        self._current_label_lbl.setText(_LABEL_TEXT.get(analyst_label, "Not labeled"))
+        self._current_label_lbl.setStyleSheet(_LABEL_STYLE.get(analyst_label, _LABEL_STYLE[None]))
+
+    def update_label_stats(self, metrics: dict) -> None:
+        """Populate the Label Statistics card on the Overview tab.
+
+        ``metrics`` is the parsed LabelMetrics response dict from
+        GET /analyses/metrics/labels.  The card is hidden when no analyses
+        have been labeled yet (total_labeled == 0).
+        """
+        if not hasattr(self, "_card_label_stats"):
+            return
+        total = metrics.get("total_labeled", 0)
+        if total == 0:
+            self._card_label_stats.hide()
+            return
+
+        by_label   = metrics.get("by_label", {})
+        by_verdict = metrics.get("by_verdict", {})
+        po  = metrics.get("phishing_only", {})
+        ps  = metrics.get("phishing_or_suspicious", {})
+        spam_fp = metrics.get("spam_fp_count", 0)
+
+        def _pct(v):
+            if v is None:
+                return "—"
+            return f"{v:.1%}"
+
+        lines = [
+            f"Labeled analyses: {total}",
+            "",
+            "By label:",
+            f"  Phishing:      {by_label.get('phishing', 0)}",
+            f"  Spam/Mktg:     {by_label.get('spam_marketing', 0)}",
+            f"  Legitimate:    {by_label.get('legitimate', 0)}",
+            "",
+            "Automated verdicts on labeled set:",
+            f"  Phishing:      {by_verdict.get('phishing', 0)}",
+            f"  Suspicious:    {by_verdict.get('suspicious', 0)}",
+            f"  Benign:        {by_verdict.get('benign', 0)}",
+            "",
+            "Positive = verdict 'phishing':",
+            f"  Precision:  {_pct(po.get('precision'))}  "
+            f"Recall: {_pct(po.get('recall'))}",
+            f"  TP {po.get('tp',0)}  FP {po.get('fp',0)}  "
+            f"FN {po.get('fn',0)}  TN {po.get('tn',0)}",
+            "",
+            "Positive = verdict 'phishing' or 'suspicious':",
+            f"  Precision:  {_pct(ps.get('precision'))}  "
+            f"Recall: {_pct(ps.get('recall'))}",
+            f"  TP {ps.get('tp',0)}  FP {ps.get('fp',0)}  "
+            f"FN {ps.get('fn',0)}  TN {ps.get('tn',0)}",
+            "",
+            f"Spam flagged as threat (FP): {spam_fp}",
+        ]
+        self._lbl_label_stats.setText("\n".join(lines))
+        self._card_label_stats.show()
 
     def _on_show_in_body(self, phrases: list) -> None:
         """Switch to Body tab and highlight matched phrases.
@@ -1295,6 +1452,9 @@ class ReportPage(QWidget):
         self._bar_behav.set_score(detail.behavioral_score, is_dark)
         self._bar_bec.set_score(detail.bec_score, is_dark)
 
+        # Right panel — analyst label
+        self.update_label(getattr(detail, "analyst_label", None))
+
         # Right panel — auth chips
         h = detail.header_info
         def _preset(v: str) -> str:
@@ -1343,3 +1503,5 @@ class ReportPage(QWidget):
 
         from frontend.views._report_display import populate
         populate(self, detail)
+        # Refresh the stats panel whenever a completed analysis is shown
+        self.labelMetricsRequested.emit()

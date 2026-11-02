@@ -44,7 +44,18 @@ DEFAULT_URGENCY_KEYWORDS: list[str] = [
 ]
 
 DEFAULT_BRAND_DOMAINS: dict[str, list[str]] = {
-    "microsoft": ["microsoft.com", "live.com", "office.com"],
+    # "microsoft" (bare label, no dot) covers the .microsoft branded TLD:
+    # any domain that ends with ".microsoft" (e.g. teams.mail.microsoft)
+    # matches the endswith("." + "microsoft") exemption in find_lookalike_domain.
+    "microsoft": [
+        "microsoft.com",
+        "live.com",
+        "office.com",
+        "microsoftonline.com",
+        "office365.com",
+        "sharepoint.com",
+        "microsoft",         # covers the .microsoft branded TLD (*.microsoft)
+    ],
     "paypal": ["paypal.com"],
     "sam's club": ["samsclub.com"],
 }

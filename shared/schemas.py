@@ -27,6 +27,23 @@ class Verdict(str, Enum):
     BENIGN = "benign"
 
 
+class AnalystLabel(str, Enum):
+    """Human-assigned ground-truth label for a completed analysis.
+
+    phishing        — the analyst confirms this is a phishing email.
+    spam_marketing  — the analyst identifies bulk/marketing mail, not a targeted attack.
+    legitimate      — the analyst confirms this is a genuine, non-malicious email.
+
+    NULL (no label) means the analysis has not yet been reviewed.
+    spam_marketing is treated as a negative (non-threat) class in metrics
+    calculations, reported separately from legitimate to distinguish "noise"
+    from "actually safe".
+    """
+    PHISHING = "phishing"
+    SPAM_MARKETING = "spam_marketing"
+    LEGITIMATE = "legitimate"
+
+
 class AuthResult(BaseModel):
     spf: str = "unknown"
     dkim: str = "unknown"
@@ -122,6 +139,9 @@ class EmailSummary(BaseModel):
     verdict: Verdict | None = None
     score: int | None = None
     created_at: datetime
+    # Analyst label — NULL means not yet reviewed
+    analyst_label: AnalystLabel | None = None
+    labeled_at: datetime | None = None
 
 
 class EmailDetail(EmailSummary):
@@ -299,6 +319,54 @@ class SettingsUpdate(BaseModel):
     sandbox_api_key: str | None = Field(default=None, max_length=255)
     # Privacy: active URL fetch toggle
     active_url_fetch: bool | None = None
+
+
+class LabelUpdate(BaseModel):
+    """Body for PATCH /analyses/{id}/label.
+
+    Pass analyst_label=null (JSON null) to clear an existing label.
+    Allowed values are enforced by the AnalystLabel enum; FastAPI returns
+    422 automatically for any other string.
+    """
+    analyst_label: AnalystLabel | None = None
+
+
+class ConfusionCounts(BaseModel):
+    """Raw confusion-matrix cell counts for one positive-class definition."""
+    tp: int = 0     # label=phishing AND verdict matches positive definition
+    fp: int = 0     # label=negative (legitimate or spam_marketing) AND verdict matches positive
+    fn: int = 0     # label=phishing AND verdict does NOT match positive
+    tn: int = 0     # label=negative AND verdict does NOT match positive
+    precision: float | None = None   # tp / (tp+fp), None when denominator is 0
+    recall: float | None = None      # tp / (tp+fn), None when denominator is 0
+    f1: float | None = None          # harmonic mean of precision/recall
+
+
+class LabelMetrics(BaseModel):
+    """Response for GET /metrics/labels.
+
+    Computed only over analyses that have been labeled (analyst_label != null).
+    Two confusion matrices are reported:
+      phishing_only  — positive = verdict "phishing"
+      phishing_or_suspicious — positive = verdict "phishing" OR "suspicious"
+
+    spam_fp_count: number of labeled spam_marketing emails whose verdict was
+    "phishing" or "suspicious" — a cross-class FP measure useful for tuning
+    sensitivity vs. spam noise.
+
+    Counts by label and by verdict let the caller build whatever aggregate
+    they need without a second round-trip.
+    """
+    total_labeled: int = 0
+    by_label: dict[str, int] = {}       # {"phishing": n, "spam_marketing": n, "legitimate": n}
+    by_verdict: dict[str, int] = {}     # {"phishing": n, "suspicious": n, "benign": n}
+
+    phishing_only: ConfusionCounts = ConfusionCounts()
+    phishing_or_suspicious: ConfusionCounts = ConfusionCounts()
+
+    # Spam-as-positive-FP: how many spam_marketing-labeled emails were flagged
+    # as phishing or suspicious by the automated analysis.
+    spam_fp_count: int = 0
 
 
 class ApiKeysUpdate(BaseModel):

@@ -158,6 +158,12 @@ class EmailAnalysis(Base):
     score: Mapped[int | None] = mapped_column(Integer, default=None)
     verdict: Mapped[str | None] = mapped_column(String(16), default=None)
 
+    # Analyst labeling — set manually after automated analysis completes.
+    # Allowed values: "phishing" | "spam_marketing" | "legitimate" | None
+    # NULL means not yet labeled (the default for all analyses).
+    analyst_label: Mapped[str | None] = mapped_column(String(20), default=None)
+    labeled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow

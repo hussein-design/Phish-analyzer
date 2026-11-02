@@ -90,6 +90,7 @@ class AnalysisRepository:
         search: str | None = None,
         status: str | None = None,
         verdict: str | None = None,
+        label: str | None = None,
         sort_by: str = "created_at",
         sort_dir: str = "desc",
     ) -> tuple[list[EmailAnalysis], int]:
@@ -111,6 +112,14 @@ class AnalysisRepository:
         if verdict:
             stmt = stmt.where(EmailAnalysis.verdict == verdict)
             count_stmt = count_stmt.where(EmailAnalysis.verdict == verdict)
+        if label is not None:
+            if label == "unlabeled":
+                # Special sentinel: filter to rows with no analyst label
+                stmt = stmt.where(EmailAnalysis.analyst_label.is_(None))
+                count_stmt = count_stmt.where(EmailAnalysis.analyst_label.is_(None))
+            else:
+                stmt = stmt.where(EmailAnalysis.analyst_label == label)
+                count_stmt = count_stmt.where(EmailAnalysis.analyst_label == label)
 
         column = SORTABLE_COLUMNS.get(sort_by, EmailAnalysis.created_at)
         stmt = stmt.order_by(column.desc() if sort_dir == "desc" else column.asc())
@@ -119,3 +128,16 @@ class AnalysisRepository:
         total = (await self.session.execute(count_stmt)).scalar_one()
         items = (await self.session.execute(stmt)).scalars().all()
         return list(items), total
+
+    async def get_label_counts(self) -> list[EmailAnalysis]:
+        """Return all labeled analyses (analyst_label IS NOT NULL).
+
+        Fetches only the columns needed for metrics: verdict + analyst_label.
+        Returns the full ORM objects so callers can access any field without
+        a separate query — the table is small enough that this is fine.
+        """
+        stmt = select(EmailAnalysis).where(
+            EmailAnalysis.analyst_label.is_not(None)
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())

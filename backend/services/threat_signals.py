@@ -214,6 +214,16 @@ def find_lookalike_domain(
     # subdomain like "microsoft-support.microsoft.com" would be flagged as a
     # lookalike before the exemption could fire.  Now we scan every brand's
     # legit list upfront so the per-brand logic only sees non-exempt domains.
+    #
+    # Exemption rules (applied in order, first match wins):
+    #   1. Exact match:      sender_domain == legit_entry
+    #                        e.g. "microsoft.com" matches "microsoft.com"
+    #   2. Subdomain match:  sender_domain ends with "." + legit_entry
+    #                        e.g. "mail.microsoft.com" matches "microsoft.com"
+    #   3. Branded-TLD match (bare-label entries): a legit_entry with no dot
+    #      (e.g. "microsoft") covers the entire branded TLD — any domain whose
+    #      rightmost label equals that entry is exempt.  This handles domains
+    #      like "teams.mail.microsoft" under the .microsoft branded TLD.
     for _brand, _legit_domains in brand_domains.items():
         _legit_lowers = [d.lower() for d in _legit_domains]
         if any(

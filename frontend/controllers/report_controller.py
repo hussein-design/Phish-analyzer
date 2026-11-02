@@ -83,6 +83,8 @@ class ReportController(BaseController):
         report_page.downloadRequested.connect(self._on_download_requested)
         report_page.deleteRequested.connect(self._on_delete_requested)
         report_page.reEnrichRequested.connect(self._on_re_enrich_requested)
+        report_page.labelChangeRequested.connect(self._on_label_change_requested)
+        report_page.labelMetricsRequested.connect(self._on_label_metrics_requested)
 
         # Clicking a queue item updates the center pane in-place — no page navigation
         report_page.queueItemRequested.connect(self.show_analysis)
@@ -361,3 +363,49 @@ class ReportController(BaseController):
         self.notification_center.show_toast(
             f"Re-enrichment failed: {msg}", level="error"
         )
+
+
+    # ── Analyst labeling ──────────────────────────────────────────────────────
+
+    def _on_label_change_requested(self, analysis_id: int, label) -> None:
+        """Handle analyst label button click from the report page.
+
+        ``label`` is a str ("phishing" / "spam_marketing" / "legitimate") or
+        None (clear).  We call PATCH /analyses/{id}/label and on success
+        refresh the label display, the queue item dot, and the stats panel.
+        """
+        self.run_async(
+            self.api_client.set_label,
+            analysis_id,
+            label,
+            on_success=self._on_label_set,
+            on_error=lambda err: self.notification_center.show_toast(
+                f"Could not save label: {err}", level="error"
+            ),
+        )
+
+    def _on_label_set(self, data: dict) -> None:
+        """Called after a successful PATCH /label response."""
+        from shared.schemas import EmailSummary
+        summary = EmailSummary.model_validate(data)
+        # Refresh the right-panel label display
+        lbl = summary.analyst_label.value if summary.analyst_label else None
+        self.report_page.update_label(lbl)
+        # Refresh the queue item dot/sub-line
+        self.report_page.update_queue_item(summary)
+        # Refresh the stats panel
+        self._on_label_metrics_requested()
+        action = f"set to '{lbl}'" if lbl else "cleared"
+        self.notification_center.show_toast(
+            f"Label {action}.", level="success"
+        )
+
+    def _on_label_metrics_requested(self) -> None:
+        """Fetch label metrics and update the stats panel."""
+        self.run_async(
+            self.api_client.get_label_metrics,
+            on_success=self._on_label_metrics_loaded,
+        )
+
+    def _on_label_metrics_loaded(self, data: dict) -> None:
+        self.report_page.update_label_stats(data)

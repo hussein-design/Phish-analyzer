@@ -15,12 +15,16 @@ from backend.services.analysis_service import AnalysisService
 from shared.schemas import (
     AbuseResult,
     AnalysesListResponse,
+    AnalystLabel,
     AttachmentIndicator as AttachmentIndicatorSchema,
     AuthResult,
+    ConfusionCounts,
     EmailDetail,
     EmailSummary,
     GlobalHashes,
     HeaderInfo,
+    LabelMetrics,
+    LabelUpdate,
     ShodanResult,
     UploadAccepted,
     UrlIndicator as UrlIndicatorSchema,
@@ -30,6 +34,7 @@ router = APIRouter()
 
 
 def _to_summary(a: EmailAnalysis) -> EmailSummary:
+    _lbl = getattr(a, "analyst_label", None)
     return EmailSummary(
         id=a.id,
         filename=a.filename,
@@ -39,6 +44,8 @@ def _to_summary(a: EmailAnalysis) -> EmailSummary:
         verdict=a.verdict,
         score=a.score,
         created_at=a.created_at,
+        analyst_label=_lbl if isinstance(_lbl, str) else None,
+        labeled_at=getattr(a, "labeled_at", None),
     )
 
 
@@ -184,6 +191,12 @@ def _to_detail(a: EmailAnalysis) -> EmailDetail:
         # NULL for pre-Phase-C rows — the frontend must not render NULL as
         # "no signals fired".
         reason_evidence=getattr(a, "reason_evidence", None),
+        # Analyst labeling — NULL means not yet reviewed.
+        # Guard: if analyst_label is not a plain str (e.g. MagicMock in tests),
+        # coerce to None so Pydantic's enum validator never sees a non-string.
+        analyst_label=getattr(a, "analyst_label", None) if isinstance(
+            getattr(a, "analyst_label", None), str) else None,
+        labeled_at=getattr(a, "labeled_at", None),
     )
 
 
@@ -208,6 +221,14 @@ async def list_emails(
     search: str | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
     verdict: str | None = Query(default=None),
+    label: str | None = Query(
+        default=None,
+        description=(
+            "Filter by analyst label. "
+            "Values: phishing | spam_marketing | legitimate | unlabeled. "
+            "'unlabeled' returns analyses with no analyst label."
+        ),
+    ),
     sort_by: str = Query(default="created_at"),
     sort_dir: str = Query(default="desc"),
     page: int = Query(default=1, ge=1),
@@ -220,11 +241,96 @@ async def list_emails(
         search=search,
         status=status_filter,
         verdict=verdict,
+        label=label,
         sort_by=sort_by,
         sort_dir=sort_dir,
     )
     return AnalysesListResponse(
         items=[_to_summary(a) for a in items], total=total, page=page, page_size=page_size
+    )
+
+
+@router.get("/metrics/labels", response_model=LabelMetrics)
+async def get_label_metrics(
+    session: AsyncSession = Depends(get_session),
+) -> LabelMetrics:
+    """Return confusion-matrix metrics computed over all labeled analyses.
+
+    Only analyses with a non-null analyst_label are included.
+    The confusion matrix is reported twice:
+      - phishing_only: positive = automated verdict "phishing"
+      - phishing_or_suspicious: positive = verdict "phishing" OR "suspicious"
+
+    Positive ground-truth = analyst_label "phishing".
+    Negative ground-truth = analyst_label "legitimate" OR "spam_marketing".
+    spam_fp_count = spam_marketing-labeled emails with a positive automated verdict.
+    """
+    labeled = await AnalysisRepository(session).get_label_counts()
+
+    by_label: dict[str, int] = {}
+    by_verdict: dict[str, int] = {}
+
+    # Confusion matrix accumulators for two positive-class definitions
+    # Names: tp/fp/fn/tn for "phishing only" and "phishing or suspicious"
+    po_tp = po_fp = po_fn = po_tn = 0   # phishing_only
+    ps_tp = ps_fp = ps_fn = ps_tn = 0   # phishing_or_suspicious
+    spam_fp = 0
+
+    for a in labeled:
+        lbl = a.analyst_label   # "phishing" | "spam_marketing" | "legitimate"
+        verd = (a.verdict or "").lower()
+
+        # Tally raw counts
+        by_label[lbl] = by_label.get(lbl, 0) + 1
+        if verd:
+            by_verdict[verd] = by_verdict.get(verd, 0) + 1
+
+        gt_positive = (lbl == AnalystLabel.PHISHING.value)
+        gt_negative = not gt_positive   # includes spam_marketing + legitimate
+
+        # ── phishing_only confusion (positive = verdict "phishing") ──────
+        pred_positive_po = (verd == "phishing")
+        if gt_positive and pred_positive_po:
+            po_tp += 1
+        elif gt_negative and pred_positive_po:
+            po_fp += 1
+        elif gt_positive and not pred_positive_po:
+            po_fn += 1
+        else:
+            po_tn += 1
+
+        # ── phishing_or_suspicious confusion ─────────────────────────────
+        pred_positive_ps = verd in ("phishing", "suspicious")
+        if gt_positive and pred_positive_ps:
+            ps_tp += 1
+        elif gt_negative and pred_positive_ps:
+            ps_fp += 1
+        elif gt_positive and not pred_positive_ps:
+            ps_fn += 1
+        else:
+            ps_tn += 1
+
+        # spam_fp: spam_marketing labeled but flagged as threat
+        if lbl == AnalystLabel.SPAM_MARKETING.value and verd in ("phishing", "suspicious"):
+            spam_fp += 1
+
+    def _confusion(tp: int, fp: int, fn: int, tn: int) -> ConfusionCounts:
+        prec = tp / (tp + fp) if (tp + fp) > 0 else None
+        rec  = tp / (tp + fn) if (tp + fn) > 0 else None
+        f1   = (
+            2 * prec * rec / (prec + rec)
+            if (prec is not None and rec is not None and (prec + rec) > 0)
+            else None
+        )
+        return ConfusionCounts(tp=tp, fp=fp, fn=fn, tn=tn, precision=prec, recall=rec, f1=f1)
+
+    return LabelMetrics(
+        total_labeled=len(labeled),
+        by_label=by_label,
+        by_verdict=by_verdict,
+        phishing_only=_confusion(po_tp, po_fp, po_fn, po_tn),
+        phishing_or_suspicious=_confusion(ps_tp, ps_fp, ps_fn, ps_tn),
+        spam_fp_count=spam_fp,
     )
 
 
@@ -236,6 +342,38 @@ async def get_email(
     if analysis is None:
         raise AnalysisNotFoundError(f"Analysis {analysis_id} not found")
     return _to_detail(analysis)
+
+
+@router.patch("/{analysis_id}/label", response_model=EmailSummary)
+async def set_analyst_label(
+    analysis_id: int,
+    body: LabelUpdate,
+    session: AsyncSession = Depends(get_session),
+) -> EmailSummary:
+    """Set or clear the analyst label on a completed analysis.
+
+    Pass ``{"analyst_label": "phishing"}`` to label, or
+    ``{"analyst_label": null}`` to remove an existing label.
+
+    Returns the updated EmailSummary so the frontend can refresh the list
+    row without a full detail re-fetch.
+    """
+    from datetime import datetime, timezone
+
+    repo = AnalysisRepository(session)
+    analysis = await repo.get_by_id(analysis_id)
+    if analysis is None:
+        raise AnalysisNotFoundError(f"Analysis {analysis_id} not found")
+
+    if body.analyst_label is None:
+        analysis.analyst_label = None
+        analysis.labeled_at = None
+    else:
+        analysis.analyst_label = body.analyst_label.value
+        analysis.labeled_at = datetime.now(timezone.utc)
+
+    await repo.save(analysis)
+    return _to_summary(analysis)
 
 
 @router.delete("", status_code=200)
