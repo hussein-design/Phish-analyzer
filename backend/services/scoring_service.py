@@ -7,6 +7,20 @@ app_settings DB row (via the caller) instead of config.yaml.
 Every url/attachment row-dict is mutated in place to record which indicator
 tripped a rule, so the caller can persist those flags onto
 UrlIndicator/AttachmentIndicator rows.
+
+Scoring precision rules (applied on top of base weights):
+  - VirusTotal malicious URL: base pts when ≥ vt_thresh; +1 bonus at ≥ 5 engines;
+    +2 bonus at ≥ 10 engines (net: base+1 and base+2 respectively).
+  - Suspicious redirect chain: points only when the final destination is also
+    flagged (VT malicious, raw-IP host, or brand/look-alike mismatch). A
+    tracking-only redirect chain that resolves to a clean domain scores 0 pts
+    but the reason is still appended as informational.
+  - Return-Path/From and Reply-To/From domain mismatches: no points when the
+    two domains share a registered domain (last two labels), or when the
+    mismatching domain belongs to a known ESP (configurable via
+    ``esp_domains`` key in scoring_weights, defaulting to
+    DEFAULT_ESP_DOMAINS). The reason string is still appended as
+    informational so analysts can see it.
 """
 
 from __future__ import annotations
@@ -21,10 +35,160 @@ VERDICT_BENIGN = "benign"
 
 _IP_HOST_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
+# ── ESP allowlist ─────────────────────────────────────────────────────────────
+# Domains used by legitimate Email Service Providers that routinely appear as
+# Return-Path / bounce-address domains even when the From domain is the brand's
+# own domain.  Scoring a Return-Path mismatch for these would produce
+# false-positives on every marketing or transactional email sent through a
+# reputable ESP.
+#
+# !! FALSE-POSITIVE RISK !!  A phisher who manages to abuse one of these ESPs
+# (sending through SendGrid, etc.) will have the Return-Path mismatch
+# suppressed.  Mitigation: the other signals (VT, lookalike domain, BEC) still
+# fire independently.  The ESP list is intentionally narrow and kept to
+# well-known providers; add only providers with strict abuse-reporting policies.
+DEFAULT_ESP_DOMAINS: frozenset[str] = frozenset({
+    "hubspotemail.net",
+    "constantcontact.com",
+    "sendgrid.net",
+    "mailchimp.com",
+    "sendersrv.com",
+    "amazonses.com",
+    "qwikcilver.com",
+    # common SendGrid bounce-address sub-domains
+    "em.example.com",   # placeholder pattern — callers supply via config
+})
+
 
 def _url_host(url: str) -> str:
     after_scheme = url.split("://", 1)[-1]
     return after_scheme.split("/", 1)[0].split(":", 1)[0]
+
+
+# Known two-label public suffixes (second-level TLDs).  When the last two
+# labels of a domain match one of these, the registered domain is the three
+# labels to the right of any further subdomains — e.g.
+#   shops.co.uk  → shops.co.uk  (the registrable part)
+#   news.bbc.co.uk → bbc.co.uk
+#
+# tldextract is not a current dependency; this built-in list covers the
+# most common multi-part PSL entries seen in enterprise email analysis.
+# It is intentionally narrow — false negatives (treating a 2-label PSL
+# entry as a single-label TLD) are much safer than false positives.
+#
+# Add entries here if a new region becomes relevant; keep sorted.
+_TWO_LABEL_SUFFIXES: frozenset[str] = frozenset({
+    "ac.uk",
+    "co.in",
+    "co.jp",
+    "co.nz",
+    "co.uk",
+    "co.za",
+    "com.au",
+    "com.br",
+    "com.cn",
+    "com.my",
+    "com.sg",
+    "gov.uk",
+    "ne.jp",
+    "or.jp",
+    "org.uk",
+})
+
+
+def _registered_domain(domain: str | None) -> str:
+    """Return the registered domain of *domain*, respecting multi-part suffixes.
+
+    Examples:
+        growth.seceon.com   → seceon.com
+        seceon.com          → seceon.com
+        news.bbc.co.uk      → bbc.co.uk
+        stedone.co.za       → stedone.co.za
+        evil.co.za          → evil.co.za   (different from stedone.co.za)
+        mail.google.co.uk   → google.co.uk
+
+    When the last two labels form a known two-label public suffix (e.g. co.uk,
+    co.za) the registered domain is label[-3] + suffix; otherwise it is the
+    standard last-two-labels.  A bare suffix with no label in front
+    (e.g. "co.uk" submitted directly) is returned as-is.
+    """
+    if not domain:
+        return ""
+    labels = domain.lower().rstrip(".").split(".")
+    if len(labels) == 1:
+        return labels[0]
+
+    suffix_candidate = ".".join(labels[-2:])
+    if suffix_candidate in _TWO_LABEL_SUFFIXES:
+        # Need at least one label in front of the 2-label suffix
+        if len(labels) >= 3:
+            return ".".join(labels[-3:])
+        # Bare suffix (e.g. "co.uk" with no registrable label) — return as-is
+        return suffix_candidate
+
+    # Standard case: registered domain = last two labels
+    return suffix_candidate
+
+
+def _is_esp_domain(domain: str | None, esp_set: frozenset[str]) -> bool:
+    """Return True if *domain* or any of its parent domains is in *esp_set*."""
+    if not domain:
+        return False
+    domain = domain.lower()
+    parts = domain.split(".")
+    # Check the full domain and each progressively shorter suffix.
+    for i in range(len(parts) - 1):
+        candidate = ".".join(parts[i:])
+        if candidate in esp_set:
+            return True
+    return False
+
+
+def _should_score_header_issue(
+    issue: str,
+    from_domain: str | None,
+    esp_set: frozenset[str],
+) -> bool:
+    """Return True only when a Reply-To / Return-Path mismatch header issue
+    should contribute points to the score.
+
+    Returns False (informational-only, no points) when:
+      (a) the mismatching domain shares a registered domain with *from_domain*
+          (e.g. growth.seceon.com vs seceon.com), OR
+      (b) the mismatching domain is a known ESP domain.
+
+    Returns True for all other issue strings (including non-mismatch issues).
+
+    !! FALSE-POSITIVE note: a phisher who also controls a subdomain of the
+    victim's brand domain (registered-domain match) or sends through a major
+    ESP would have this suppressed.  Both are edge cases; other signals still
+    fire independently.  Document in README if adding new ESP entries.
+    """
+    # Only applies to the two mismatch patterns produced by analyze_headers()
+    _MISMATCH_PREFIX = (
+        "Reply-To domain (",
+        "Return-Path domain (",
+    )
+    if not any(issue.startswith(p) for p in _MISMATCH_PREFIX):
+        return True  # not a mismatch issue — score normally
+
+    # Extract the domain inside the first parenthesis pair
+    # e.g. "Reply-To domain (growth.seceon.com) differs from From domain (seceon.com)"
+    m = re.search(r"\(([^)]+)\)", issue)
+    if not m:
+        return True  # can't parse — be conservative and score
+    mismatch_domain = m.group(1).lower()
+
+    # Suppression rule (a): same registered domain
+    if (from_domain and
+            _registered_domain(mismatch_domain) == _registered_domain(from_domain)):
+        return False
+
+    # Suppression rule (b): known ESP domain
+    if _is_esp_domain(mismatch_domain, esp_set):
+        return False
+
+    return True
 
 
 def compute_score(
@@ -95,6 +259,15 @@ def compute_score(
     pts_urlscan_suspicious  = scoring_weights.get("urlscan_suspicious", 2)
     pts_dyn_att_malicious   = scoring_weights.get("dynamic_attachment_malicious", 5)
     pts_dyn_att_suspicious  = scoring_weights.get("dynamic_attachment_suspicious", 3)
+
+    # ESP allowlist — configurable; defaults to DEFAULT_ESP_DOMAINS.
+    # Callers may override by adding an "esp_domains" list to scoring_weights.
+    _esp_override = scoring_weights.get("esp_domains")
+    _esp_set: frozenset[str] = (
+        frozenset(d.lower() for d in _esp_override)
+        if isinstance(_esp_override, (list, tuple, set, frozenset))
+        else DEFAULT_ESP_DOMAINS
+    )
 
     from_addr = from_addr or ""
 
@@ -184,9 +357,12 @@ def compute_score(
             reasons.append("DKIM failed for this message")
     # dkim="none" → message unsigned; no points, no reason string
 
-    # Header issues
+    # Header issues — Reply-To/Return-Path mismatches are always appended as
+    # informational reasons, but only score points when neither suppression
+    # rule applies (same registered domain, or known ESP).
     for issue in header_issues:
-        score += pts_header_issue
+        if _should_score_header_issue(issue, from_domain, _esp_set):
+            score += pts_header_issue
         reasons.append(issue)
 
     # URL-based checks. Every qualifying URL gets its own flag set (so each
@@ -238,8 +414,35 @@ def compute_score(
         score += pts_punycode
         reasons.append(f"URL uses punycode encoding (possible IDN homograph): {url_punycode_hit}")
     if redirect_suspicious_hit:
-        score += pts_redirect_suspicious
-        reasons.append(f"Suspicious redirect chain detected: {redirect_suspicious_hit}")
+        # Score only when the final destination is independently flagged.
+        # A tracking redirect that resolves to a clean URL is informational only.
+        #
+        # "flagged final destination" criteria:
+        #   (a) any URL in the chain is VT-malicious above threshold, OR
+        #   (b) the final host is a raw IP address (already flagged above), OR
+        #   (c) the sender domain is a lookalike/brand-mismatch (is_lookalike_domain)
+        #
+        # !! FALSE-POSITIVE note: a sophisticated phisher who chains through a
+        # clean intermediate and only shows the malicious payload after the scan
+        # will not trigger (a).  This is a known, managed limitation documented
+        # in the README.
+        _redirect_final_flagged = (
+            # (a) any URL in the analysed set is VT-malicious
+            any((u.get("vt_malicious", 0) or 0) >= vt_thresh for u in urls)
+            # (b) any URL resolves to a raw IP host (already scored above)
+            or bool(ip_host_hit)
+            # (c) the sending domain itself is a lookalike/brand-spoof
+            or is_lookalike_domain
+        )
+        if _redirect_final_flagged:
+            score += pts_redirect_suspicious
+            reasons.append(f"Suspicious redirect chain detected: {redirect_suspicious_hit}")
+        else:
+            # Informational only — chain exists but destination appears clean
+            reasons.append(
+                f"Redirect chain detected (informational — destination not independently flagged): "
+                f"{redirect_suspicious_hit}"
+            )
 
     # Attachment checks -- same "flag every match, score once per rule" shape.
     exec_hit = None
@@ -299,11 +502,17 @@ def compute_score(
         score += pts_vt_hash
         reasons.append(f"VirusTotal: attachment '{fn}' flagged malicious by {mal} engines")
 
-    # VirusTotal-based scoring
+    # VirusTotal-based scoring — tiered by engine count.
     # BUG-06 fix: score once per analysis, not once per matching URL.
-    # Every other rule in this function follows the "hit-once" pattern;
-    # the old loop incremented the score for EACH URL that exceeded the
-    # threshold, inflating the score arbitrarily for emails with many URLs.
+    #
+    # Tiers (on top of base threshold vt_thresh):
+    #   ≥ vt_thresh (default 3) engines → vt_pts (default 4)
+    #   ≥ 5 engines                     → vt_pts + 1  (stronger signal)
+    #   ≥ 10 engines                    → vt_pts + 2  (near-certain malicious)
+    #
+    # FALSE-POSITIVE note: a URL with exactly vt_thresh detections may be a
+    # marginal/grey verdict; the base tier keeps the same behaviour as before
+    # this change so existing analyses are not retroactively affected.
     vt_url_hit: tuple[str, int] | None = None
     for u in urls:
         mal = u.get("vt_malicious", 0) or 0
@@ -311,7 +520,13 @@ def compute_score(
             vt_url_hit = (u["url"], mal)
     if vt_url_hit:
         hit_url, hit_mal = vt_url_hit
-        score += vt_pts
+        if hit_mal >= 10:
+            vt_pts_actual = vt_pts + 2
+        elif hit_mal >= 5:
+            vt_pts_actual = vt_pts + 1
+        else:
+            vt_pts_actual = vt_pts
+        score += vt_pts_actual
         reasons.append(f"VirusTotal: URL {hit_url} flagged malicious by {hit_mal} engines")
 
     # AbuseIPDB-based scoring

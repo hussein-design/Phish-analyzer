@@ -47,3 +47,6 @@ desktop.ini
 # at build time if Pillow is available for a higher-quality version)
 !assets/icons/
 !assets/icons/app.ico
+
+metrics_*.json
+unlabeled.txt

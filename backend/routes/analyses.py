@@ -25,6 +25,8 @@ from shared.schemas import (
     HeaderInfo,
     LabelMetrics,
     LabelUpdate,
+    RescoreAllResult,
+    RescoreResult,
     ShodanResult,
     UploadAccepted,
     UrlIndicator as UrlIndicatorSchema,
@@ -466,4 +468,46 @@ async def download_report(
         content=docx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
+    )
+
+@router.post("/{analysis_id}/rescore", response_model=RescoreResult)
+async def rescore_analysis(
+    analysis_id: int,
+    service: AnalysisService = Depends(get_analysis_service),
+) -> RescoreResult:
+    """Re-parse the stored .eml and re-run static, behavioral, and BEC scoring.
+
+    Reuses the existing enrichment columns (VT, AbuseIPDB, Shodan, urlscan,
+    sandbox) — makes no new network calls.
+
+    Preserves analyst_label, labeled_at, and created_at unchanged.
+
+    Returns the old and new verdict/score for the analysis.
+    If the .eml file is missing the result is returned with skipped=True.
+    """
+    result = await service.rescore(analysis_id)
+    if result.get("skip_reason") == "not found":
+        raise AnalysisNotFoundError(f"Analysis {analysis_id} not found")
+    return RescoreResult(**result)
+
+
+@router.post("/rescore-all", response_model=RescoreAllResult)
+async def rescore_all_analyses(
+    service: AnalysisService = Depends(get_analysis_service),
+) -> RescoreAllResult:
+    """Queue a rescore for every DONE analysis.
+
+    For each DONE analysis whose .eml file exists, a background task is
+    started that re-parses the file and re-runs static, behavioral, and BEC
+    scoring reusing stored enrichment data (no network calls).
+
+    Analyses whose .eml file is missing are reported immediately in the
+    ``skipped`` list with a reason.
+
+    Returns immediately with the number of tasks queued and any skipped items.
+    """
+    result = await service.rescore_all()
+    return RescoreAllResult(
+        queued=result["queued"],
+        skipped=[RescoreResult(**s) for s in result["skipped"]],
     )

@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -1492,6 +1492,419 @@ class AnalysisService:
             # str(exc) can contain SQL, filesystem paths, or API key fragments.
             safe_msg = f"Analysis pipeline error: {type(exc).__name__}"
             await self._mark_status(analysis_id, "FAILED", error_message=safe_msg)
+
+    # ── Rescore ───────────────────────────────────────────────────────────────
+
+    async def rescore(self, analysis_id: int) -> dict:
+        """Re-parse the stored .eml and re-run static + behavioral + BEC scoring.
+
+        Enrichment data already on the row (VT, AbuseIPDB, Shodan, urlscan,
+        sandbox) is reused without any new network calls.  ``analyst_label``,
+        ``labeled_at``, and ``created_at`` are preserved unchanged.
+
+        Returns a dict with keys:
+          id, old_verdict, old_score, new_verdict, new_score,
+          skipped (bool), skip_reason (str|None).
+        """
+        async with self.session_factory() as session:
+            analysis = await AnalysisRepository(session).get_by_id(analysis_id)
+            if analysis is None:
+                return {"id": analysis_id, "skipped": True, "skip_reason": "not found",
+                        "old_verdict": None, "old_score": None,
+                        "new_verdict": None, "new_score": None}
+
+            if analysis.status != "DONE":
+                return {"id": analysis_id, "skipped": True,
+                        "skip_reason": f"status is {analysis.status}, not DONE",
+                        "old_verdict": analysis.verdict, "old_score": analysis.score,
+                        "new_verdict": None, "new_score": None}
+
+        stored_path = analysis.stored_path
+        if not stored_path or not Path(stored_path).exists():
+            return {"id": analysis_id, "skipped": True,
+                    "skip_reason": f"file missing: {stored_path}",
+                    "old_verdict": analysis.verdict, "old_score": analysis.score,
+                    "new_verdict": None, "new_score": None}
+
+        raw_bytes = Path(stored_path).read_bytes()
+        old_verdict = analysis.verdict
+        old_score   = analysis.score
+
+        # ── Re-parse the .eml ─────────────────────────────────────────────
+        loop = asyncio.get_running_loop()
+        parsed = await loop.run_in_executor(None, eml.parse_eml_bytes, raw_bytes)
+
+        body_text        = eml.extract_text_from_body(parsed.get("body", {}))
+        attachments_raw  = parsed.get("attachment", []) or []
+        headers          = parsed.get("header", {}) or {}
+        header_info      = eml.analyze_headers(parsed)
+        urls             = eml.extract_urls_from_body(parsed.get("body", {}), body_text)
+        message_id       = eml.get_message_id(parsed, headers)
+        subject          = eml.get_subject(parsed, headers)
+        in_reply_to      = eml.get_in_reply_to(parsed, headers)
+
+        # Phase 1 social-engineering signals
+        mime_parts      = eml.extract_mime_parts(parsed)
+        html_bodies     = threat_signals.extract_html_bodies(parsed)
+        anchor_mismatches_raw: list = []
+        for html in html_bodies:
+            anchor_mismatches_raw.extend(threat_signals.detect_anchor_mismatches(html))
+        seen_anchors: set[tuple[str, str]] = set()
+        anchor_mismatches: list[dict] = []
+        for am in anchor_mismatches_raw:
+            key = (am.display_text[:80], am.href[:120])
+            if key not in seen_anchors:
+                seen_anchors.add(key)
+                anchor_mismatches.append({
+                    "display_text": am.display_text,
+                    "href": am.href,
+                    "reason": am.reason,
+                })
+        lure_matches  = threat_signals.detect_lure_categories(body_text)
+        lure_categories = [
+            {"category": lm.category, "matched_keywords": lm.matched_keywords}
+            for lm in lure_matches
+        ]
+
+        # ── Load settings (needed for scoring weights, brand domains, lists) ─
+        async with self.session_factory() as _s:
+            settings         = await SettingsRepository(_s).get()
+            scoring_weights  = dict(settings.scoring_weights)
+            brand_domains    = dict(settings.brand_domains)
+            suspicious_keywords = list(settings.url_suspicious_keywords)
+            suspicious_tlds     = list(settings.suspicious_tlds)
+            url_shorteners      = list(settings.url_shorteners)
+            urgency_keywords    = list(settings.urgency_keywords)
+
+        # ── Re-run static attachment analysis ────────────────────────────
+        att_intel_results = []
+        decoded_payloads: list[bytes] = []
+        for att in attachments_raw:
+            payload = att.get("payload") or b""
+            if isinstance(payload, str):
+                import base64 as _b64
+                try:
+                    payload = _b64.b64decode(payload, validate=False)
+                except Exception:
+                    payload = b""
+            decoded_payloads.append(payload)
+            fname      = att.get("filename")
+            declared_ct = eml.get_attachment_content_type(att)
+            intel = await loop.run_in_executor(
+                None, att_intel.analyse_attachment, payload, fname, declared_ct,
+            )
+            att_intel_results.append(intel)
+
+        # ── Build attachment rows (reuse stored VT hash + enrichment data) ─
+        async with self.session_factory() as _s2:
+            _stored = await AnalysisRepository(_s2).get_by_id(analysis_id)
+            _stored_att_map = {
+                (a.sha256 or ""):
+                    {"vt_hash_malicious": a.vt_hash_malicious or 0,
+                     "vt_hash_suspicious": a.vt_hash_suspicious or 0,
+                     "vt_hash_status": getattr(a, "vt_hash_status", None)}
+                for a in (_stored.attachments if _stored else [])
+            }
+            _stored_url_map = {
+                u.url: {
+                    "vt_malicious":  u.vt_malicious  or 0,
+                    "vt_harmless":   u.vt_harmless   or 0,
+                    "vt_suspicious": u.vt_suspicious  or 0,
+                    "expanded_url":  getattr(u, "expanded_url", None),
+                    "page_title":    getattr(u, "page_title", None),
+                    "redirect_count": getattr(u, "redirect_count", 0) or 0,
+                    "final_status_code": getattr(u, "final_status_code", None),
+                    "is_redirect_suspicious": getattr(u, "is_redirect_suspicious", False),
+                }
+                for u in (_stored.urls if _stored else [])
+            }
+            # Reuse stored enrichment scalars (no new API calls)
+            _abuse_data: dict = {}
+            if _stored:
+                _abuse_data = {
+                    "abuse_score":   _stored.abuse_score,
+                    "total_reports": _stored.abuse_total_reports,
+                    "country_code":  _stored.abuse_country,
+                    "isp":           _stored.abuse_isp,
+                }
+            _urlscan_result = None
+            if _stored and _stored.urlscan_status == "done":
+                _urlscan_result = {
+                    "status":  "done",
+                    "verdict": _stored.urlscan_verdict,
+                }
+            _dynamic_att_result = None
+            if _stored and _stored.dynamic_attachment_status == "done":
+                _dynamic_att_result = {
+                    "status":  "done",
+                    "verdict": _stored.dynamic_attachment_verdict,
+                    "score":   _stored.dynamic_attachment_score,
+                }
+
+        attachment_rows = []
+        for att, intel in zip(attachments_raw, att_intel_results):
+            sha = eml.hash_attachment_content(att)
+            stored_vt = _stored_att_map.get(sha or "", {})
+            attachment_rows.append({
+                "filename":            att.get("filename"),
+                "content_type":        eml.get_attachment_content_type(att),
+                "sha256":              sha,
+                "is_executable_like":  False,
+                "is_double_extension": False,
+                "vt_hash_malicious":   stored_vt.get("vt_hash_malicious", 0),
+                "vt_hash_suspicious":  stored_vt.get("vt_hash_suspicious", 0),
+                "vt_hash_status":      stored_vt.get("vt_hash_status"),
+                "is_macro_enabled":          intel.is_macro_enabled,
+                "has_embedded_executable":   intel.has_embedded_executable,
+                "is_archive":                intel.is_archive,
+                "mime_magic_mismatch":       intel.mime_magic_mismatch,
+                "file_metadata": intel.to_dict() if (
+                    intel.is_macro_enabled or intel.mime_magic_mismatch
+                    or intel.has_embedded_executable or intel.file_metadata
+                ) else None,
+            })
+
+        # ── Build URL rows (reuse stored VT + redirect data) ─────────────
+        url_rows = []
+        for u in urls:
+            stored_u = _stored_url_map.get(u, {})
+            url_rows.append({
+                "url":                    u,
+                "vt_malicious":           stored_u.get("vt_malicious", 0),
+                "vt_harmless":            stored_u.get("vt_harmless", 0),
+                "vt_suspicious":          stored_u.get("vt_suspicious", 0),
+                "is_suspicious_keyword":  False,
+                "is_ip_host":             False,
+                "is_shortener":           False,
+                "is_suspicious_tld":      False,
+                "is_punycode":            False,
+                "expanded_url":           stored_u.get("expanded_url"),
+                "page_title":             stored_u.get("page_title"),
+                "redirect_count":         stored_u.get("redirect_count", 0),
+                "final_status_code":      stored_u.get("final_status_code"),
+                "is_redirect_suspicious": stored_u.get("is_redirect_suspicious", False),
+            })
+
+        # ── Behavioral + BEC scoring (DB-reads only, no network) ─────────
+        _recipient = eml.get_recipient(parsed, headers) or "unknown@local"
+        behavioral_result_obj = None
+        async with self.session_factory() as _beh_session:
+            try:
+                behavioral_result_obj = await behavioral_svc.compute_behavioral_signals(
+                    session=_beh_session,
+                    from_addr=header_info["from_addr"],
+                    from_domain=header_info["from_domain"],
+                    subject=subject,
+                    message_id=message_id,
+                    in_reply_to=in_reply_to,
+                    email_date=eml.get_email_date(parsed, headers),
+                    recipient=_recipient,
+                    brand_domains=brand_domains,
+                    scoring_weights=scoring_weights,
+                    lookalike_threshold=scoring_weights.get(
+                        "brand_domain_lookalike_threshold", 82
+                    ),
+                )
+            except Exception as _exc:
+                logger.warning(
+                    "Rescore: behavioral signals failed for id=%s: %s",
+                    analysis_id, type(_exc).__name__,
+                )
+
+        bec_result_obj = None
+        async with self.session_factory() as _bec_session:
+            try:
+                _fts = (
+                    behavioral_result_obj.sig_first_time_sender
+                    if behavioral_result_obj is not None else None
+                )
+                bec_result_obj = await bec_svc.compute_bec_signals(
+                    session=_bec_session,
+                    from_addr=header_info["from_addr"],
+                    from_domain=header_info["from_domain"],
+                    subject=subject,
+                    message_id=message_id,
+                    in_reply_to=in_reply_to,
+                    body_text=body_text or "",
+                    recipient=_recipient,
+                    first_time_sender=_fts,
+                    scoring_weights=scoring_weights,
+                )
+            except Exception as _exc:
+                logger.warning(
+                    "Rescore: BEC signals failed for id=%s: %s",
+                    analysis_id, type(_exc).__name__,
+                )
+
+        # ── Compute new score ─────────────────────────────────────────────
+        score_info = scoring_service.compute_score(
+            from_addr=header_info["from_addr"],
+            from_domain=header_info["from_domain"],
+            auth=header_info["auth"],
+            header_issues=header_info["issues"],
+            urls=url_rows,
+            attachments=attachment_rows,
+            abuse_result=_abuse_data,
+            sender_ip=header_info["sender_ip"],
+            body_text=body_text,
+            scoring_weights=scoring_weights,
+            brand_domains=brand_domains,
+            url_suspicious_keywords=suspicious_keywords,
+            suspicious_tlds=suspicious_tlds,
+            url_shorteners=url_shorteners,
+            urgency_keywords=urgency_keywords,
+            lure_categories=lure_categories,
+            anchor_mismatches=anchor_mismatches,
+            url_detonation_result=_urlscan_result,
+            attachment_detonation_result=_dynamic_att_result,
+            behavioral_result=behavioral_result_obj,
+            bec_result=bec_result_obj,
+        )
+
+        # ── Persist — preserve analyst_label, labeled_at, created_at ─────
+        async with self.session_factory() as _save_session:
+            repo = AnalysisRepository(_save_session)
+            analysis = await repo.get_by_id(analysis_id)
+            if analysis is None:
+                return {"id": analysis_id, "skipped": True,
+                        "skip_reason": "not found during save",
+                        "old_verdict": old_verdict, "old_score": old_score,
+                        "new_verdict": None, "new_score": None}
+
+            analysis.message_id = message_id
+            analysis.subject    = subject
+            analysis.from_addr  = header_info["from_addr"]
+            analysis.from_domain = header_info["from_domain"]
+            analysis.reply_to    = header_info["reply_to"]
+            analysis.reply_domain = header_info["reply_domain"]
+            analysis.return_path  = header_info["return_path"]
+            analysis.return_domain = header_info["return_domain"]
+            analysis.sender_ip   = header_info["sender_ip"]
+            analysis.spf  = header_info["auth"]["spf"]
+            analysis.dkim = header_info["auth"]["dkim"]
+            analysis.dmarc = header_info["auth"]["dmarc"]
+            analysis.auth_headers_raw = header_info["auth_headers"]
+            analysis.header_issues    = header_info["issues"]
+
+            analysis.static_score  = score_info.get("static_score")
+            analysis.dynamic_score = score_info.get("dynamic_score")
+
+            analysis.behavioral_score          = score_info.get("behavioral_score")
+            analysis.behavioral_reasons        = score_info.get("behavioral_reasons") or []
+            analysis.sig_first_time_sender     = score_info.get("sig_first_time_sender")
+            analysis.sig_domain_age_anomaly    = score_info.get("sig_domain_age_anomaly")
+            analysis.sig_display_name_mismatch = score_info.get("sig_display_name_mismatch")
+            analysis.sig_reply_chain_break     = score_info.get("sig_reply_chain_break")
+            analysis.sig_send_time_anomaly     = score_info.get("sig_send_time_anomaly")
+
+            analysis.bec_score              = score_info.get("bec_score")
+            analysis.bec_reasons            = score_info.get("bec_reasons") or []
+            analysis.sig_vip_impersonation  = score_info.get("sig_vip_impersonation")
+            analysis.sig_financial_request  = score_info.get("sig_financial_request")
+            analysis.sig_vendor_fraud       = score_info.get("sig_vendor_fraud")
+            analysis.sig_authority_pressure = score_info.get("sig_authority_pressure")
+
+            header_flags = score_info["header_flags"]
+            analysis.is_lookalike_domain       = header_flags["is_lookalike_domain"]
+            analysis.lookalike_of              = header_flags["lookalike_of"]
+            analysis.is_punycode_domain        = header_flags["is_punycode_domain"]
+            analysis.is_suspicious_sender_tld  = header_flags["is_suspicious_sender_tld"]
+            analysis.urgency_keywords_found    = score_info["urgency_keywords_found"]
+
+            analysis.mime_parts      = mime_parts
+            analysis.lure_categories = lure_categories
+            analysis.anchor_mismatches = anchor_mismatches
+            analysis.body_text = body_text[:_MAX_BODY_TEXT_CHARS] if body_text else None
+
+            analysis.score   = score_info["score"]
+            analysis.verdict = score_info["verdict"]
+            analysis.status  = "DONE"
+            analysis.error_message = None
+
+            # Rebuild child rows (scoring_service mutates url_rows / attachment_rows in-place)
+            analysis.urls = [UrlIndicator(**row) for row in url_rows]
+            analysis.attachments = [
+                AttachmentIndicator(**row) for row in attachment_rows
+            ]
+            analysis.reasons = [
+                ScoreReason(reason_text=text, order_index=i)
+                for i, text in enumerate(score_info["reasons"])
+            ]
+
+            analysis.reason_evidence = _build_reason_evidence(
+                auth=header_info["auth"],
+                header_flags=header_flags,
+                from_addr=header_info["from_addr"],
+                from_domain=header_info["from_domain"],
+                url_rows=url_rows,
+                reasons=score_info.get("reasons") or [],
+                behavioral_result=behavioral_result_obj,
+                bec_result=bec_result_obj,
+            )
+
+            # analyst_label, labeled_at, created_at are NOT touched here.
+            await repo.save(analysis)
+
+        logger.info(
+            "Rescore complete for id=%d: %s/%s → %s/%s",
+            analysis_id, old_verdict, old_score,
+            score_info["verdict"], score_info["score"],
+        )
+        return {
+            "id":          analysis_id,
+            "skipped":     False,
+            "skip_reason": None,
+            "old_verdict": old_verdict,
+            "old_score":   old_score,
+            "new_verdict": score_info["verdict"],
+            "new_score":   score_info["score"],
+        }
+
+    async def rescore_all(self) -> dict:
+        """Queue a rescore for every DONE analysis.
+
+        For each DONE analysis:
+          - If stored_path is missing, record it in the skipped list.
+          - Otherwise fire a background task that calls self.rescore(id).
+
+        Returns immediately with ``queued`` count and ``skipped`` list.
+        No network calls are made — rescore() reuses stored enrichment.
+        """
+        from sqlalchemy import select as _select
+
+        async with self.session_factory() as _s:
+            rows = (
+                await _s.execute(
+                    _select(EmailAnalysis).where(EmailAnalysis.status == "DONE")
+                )
+            ).scalars().all()
+
+        queued = 0
+        skipped: list[dict] = []
+
+        for row in rows:
+            stored = row.stored_path
+            if not stored or not Path(stored).exists():
+                skipped.append({
+                    "id":          row.id,
+                    "skipped":     True,
+                    "skip_reason": f"file missing: {stored}",
+                    "old_verdict": row.verdict,
+                    "old_score":   row.score,
+                    "new_verdict": None,
+                    "new_score":   None,
+                })
+                continue
+
+            task = asyncio.create_task(self.rescore(row.id))
+            _in_flight_tasks[row.id] = task
+            task.add_done_callback(
+                lambda _t, aid=row.id: _in_flight_tasks.pop(aid, None)
+            )
+            queued += 1
+
+        logger.info("rescore_all: queued=%d skipped=%d", queued, len(skipped))
+        return {"queued": queued, "skipped": skipped}
 
     async def re_enrich(self, analysis_id: int) -> EmailAnalysis | None:
         """Re-run VT + AbuseIPDB enrichment on an already-completed analysis.

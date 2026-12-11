@@ -229,20 +229,27 @@ class TestBug06_VTScoringOnce:
         )
 
     def test_single_malicious_url_scores_once(self):
+        # 5 engines → tier 1 (vt_pts + 1 = 5)
         urls = [{"url": "http://evil.com", "vt_malicious": 5, "vt_harmless": 0, "vt_suspicious": 0}]
         result = self._score(urls)
-        assert result["score"] == 4, "Single malicious URL should score exactly pts_vt=4"
+        assert result["score"] == 5, (
+            f"Single malicious URL (5 engines) should score 5 (pts_vt+1); got {result['score']}"
+        )
 
     def test_three_malicious_urls_score_once_not_thrice(self):
-        """With three URLs all above threshold, score must still be +4 (once), not +12."""
+        """With three URLs all above threshold, score must still be counted once (BUG-06).
+
+        5/6/7 engines all fall in the ≥5 tier → pts_vt+1 = 5, scored once.
+        """
         urls = [
             {"url": "http://evil1.com", "vt_malicious": 5, "vt_harmless": 0, "vt_suspicious": 0},
             {"url": "http://evil2.com", "vt_malicious": 6, "vt_harmless": 0, "vt_suspicious": 0},
             {"url": "http://evil3.com", "vt_malicious": 7, "vt_harmless": 0, "vt_suspicious": 0},
         ]
         result = self._score(urls)
-        assert result["score"] == 4, (
-            f"Three malicious URLs scored {result['score']} instead of 4 (BUG-06 not fixed)"
+        # Picks first hit (5 engines) → tier 1 → pts_vt+1 = 5; scored once
+        assert result["score"] == 5, (
+            f"Three malicious URLs scored {result['score']} instead of 5 (BUG-06 not fixed)"
         )
 
     def test_below_threshold_url_does_not_score(self):

@@ -229,6 +229,23 @@ class UploadAccepted(BaseModel):
     created_at: datetime
 
 
+class RescoreResult(BaseModel):
+    """Result for a single analysis rescore."""
+    id: int
+    skipped: bool = False
+    skip_reason: str | None = None
+    old_verdict: str | None = None
+    old_score: int | None = None
+    new_verdict: str | None = None
+    new_score: int | None = None
+
+
+class RescoreAllResult(BaseModel):
+    """Result for POST /analyses/rescore-all."""
+    queued: int
+    skipped: list[RescoreResult] = []
+
+
 class AnalysesListResponse(BaseModel):
     items: list[EmailSummary]
     total: int
