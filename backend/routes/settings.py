@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models.app_settings import AppSettingsRecord
 from backend.repositories.settings_repository import SettingsRepository
 from backend.routes.deps import get_session
+from backend.services.provider_test_service import test_provider
 from shared.schemas import ApiKeysUpdate, ScoringWeights, SettingsRead, SettingsUpdate
 
 router = APIRouter()
@@ -30,6 +31,59 @@ def _to_read(record: AppSettingsRecord) -> SettingsRead:
         urlscan_key_configured=bool(getattr(record, "urlscan_key", None)),
         active_url_fetch=bool(getattr(record, "active_url_fetch", False)),
     )
+
+
+_PROVIDER_KEY_MAP: dict[str, str] = {
+    "virustotal":      "virustotal_key",
+    "abuseipdb":       "abuseipdb_key",
+    "shodan":          "shodan_key",
+    "urlscan":         "urlscan_key",
+    "anyrun":          "sandbox_api_key",
+    "hybrid_analysis": "sandbox_api_key",
+}
+
+
+@router.post("/providers/{name}/test")
+async def test_provider_endpoint(
+    name: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """POST /settings/providers/{name}/test — quota-safe connectivity check.
+
+    Uses the cheapest API endpoint that validates auth without spending
+    analysis/lookup quota (see provider_test_service for exact endpoints).
+
+    Returns {ok, status, latency_ms, message}.  The API key is NEVER
+    echoed in any response field.  The key is read from the DB server-side
+    and never returned to the client.
+    """
+    _KNOWN = frozenset(_PROVIDER_KEY_MAP)
+    if name not in _KNOWN:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown provider '{name}'. Must be one of: {sorted(_KNOWN)}",
+        )
+
+    record = await SettingsRepository(session).get()
+    key_attr = _PROVIDER_KEY_MAP[name]
+    api_key: str | None = getattr(record, key_attr, None)
+
+    # For sandbox providers, also confirm the sandbox_provider matches
+    # (anyrun / hybrid_analysis key both live in sandbox_api_key).
+    if name in ("anyrun", "hybrid_analysis"):
+        configured_provider = getattr(record, "sandbox_provider", None)
+        if configured_provider != name:
+            return {
+                "ok": False,
+                "status": "error",
+                "latency_ms": None,
+                "message": (
+                    f"Sandbox is configured for '{configured_provider or 'none'}', "
+                    f"not '{name}'."
+                ),
+            }
+
+    return await test_provider(name, api_key)
 
 
 @router.get("/keys-status")

@@ -167,3 +167,16 @@ class ApiClient:
         resp = self.session.get(self._url("/analyses/metrics/labels"), timeout=self.timeout)
         resp.raise_for_status()
         return resp.json()
+
+    def test_provider(self, name: str) -> dict:
+        """POST /settings/providers/{name}/test — connectivity + auth check.
+
+        Returns {ok, status, latency_ms, message}.  The API key is never
+        echoed; it is read from the DB server-side.
+        """
+        resp = self.session.post(
+            self._url(f"/settings/providers/{name}/test"),
+            timeout=15.0,   # backend has 10 s timeout; allow 5 s network slack
+        )
+        resp.raise_for_status()
+        return resp.json()

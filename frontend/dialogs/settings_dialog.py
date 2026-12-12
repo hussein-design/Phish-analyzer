@@ -2,10 +2,11 @@
 page, so it doesn't add a third route beyond Upload/Report.
 
 Includes:
-  - VirusTotal API key
-  - AbuseIPDB API key
-  - Shodan API key (Phase 2)
-  - Sandbox provider + API key (Phase 5)
+  - VirusTotal API key + connection test button
+  - AbuseIPDB API key + connection test button
+  - Shodan API key + connection test button
+  - urlscan.io API key + connection test button
+  - Sandbox provider + API key + connection test button
   - Full scoring weights including new Phase 1-4 signals
   - Suspicious URL keywords / TLDs / shorteners / urgency phrases
 """
@@ -19,14 +20,19 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QGroupBox,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
     QScrollArea,
     QSpinBox,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
+
+from frontend.services.tokens import Light
 
 _WEIGHT_LABELS = {
     # ── Original signals ──────────────────────────────────────────────────
@@ -62,12 +68,22 @@ _WEIGHT_LABELS = {
 
 _SANDBOX_PROVIDERS = ["", "anyrun", "hybrid_analysis"]
 
+# Status label text and color for each test state.
+# Uses tokens.py colors — no raw hex outside this table.
+_TEST_STATE: dict[str, tuple[str, str]] = {
+    "idle":    ("",                                    Light.text_muted),
+    "testing": ("Testing...",                          Light.text_muted),
+    "ok":      ("Connected",                           Light.stage_done_text),
+    "failed":  ("Failed",                              Light.stage_failed_text),
+}
+
 
 class SettingsDialog(QDialog):
     def __init__(self, settings: dict, parent=None) -> None:
         super().__init__(parent)
+        self._api_client = None     # injected by SettingsController before show
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(600)
         self.setMinimumHeight(680)
 
         outer_layout = QVBoxLayout(self)
@@ -81,61 +97,45 @@ class SettingsDialog(QDialog):
 
         # VirusTotal
         vt_configured = settings.get("virustotal_key_configured", False)
-        vt_status_label = QLabel(
-            "✓ Configured  (leave blank to keep, or type a new key to replace)"
-            if vt_configured else "✗ Not configured"
-        )
-        vt_status_label.setStyleSheet(
-            "color: #37864a; font-size: 11px;" if vt_configured
-            else "color: #c05000; font-size: 11px;"
-        )
-        self.vt_key_edit = QLineEdit()
-        self.vt_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.vt_key_edit.setPlaceholderText(
-            "Leave blank to keep existing key" if vt_configured
-            else "Paste your VirusTotal API key here"
-        )
-        vt_widget = _key_widget(vt_status_label, self.vt_key_edit)
+        self.vt_key_edit = _make_key_edit(vt_configured)
+        self._vt_test_btn, self._vt_test_label, self._vt_msg_edit = \
+            _make_test_widgets()
+        self._vt_test_btn.clicked.connect(lambda: self._run_test("virustotal", self._vt_test_btn, self._vt_test_label, self._vt_msg_edit))
+        vt_row = _make_key_row(vt_configured, self.vt_key_edit, self._vt_test_btn, self._vt_test_label, self._vt_msg_edit,
+                               configured_hint="leave blank to keep, or type a new key to replace")
 
         # AbuseIPDB
         abuse_configured = settings.get("abuseipdb_key_configured", False)
-        abuse_status_label = QLabel(
-            "✓ Configured  (leave blank to keep, or type a new key to replace)"
-            if abuse_configured else "✗ Not configured"
-        )
-        abuse_status_label.setStyleSheet(
-            "color: #37864a; font-size: 11px;" if abuse_configured
-            else "color: #c05000; font-size: 11px;"
-        )
-        self.abuse_key_edit = QLineEdit()
-        self.abuse_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.abuse_key_edit.setPlaceholderText(
-            "Leave blank to keep existing key" if abuse_configured
-            else "Paste your AbuseIPDB API key here"
-        )
-        abuse_widget = _key_widget(abuse_status_label, self.abuse_key_edit)
+        self.abuse_key_edit = _make_key_edit(abuse_configured)
+        self._abuse_test_btn, self._abuse_test_label, self._abuse_msg_edit = \
+            _make_test_widgets()
+        self._abuse_test_btn.clicked.connect(lambda: self._run_test("abuseipdb", self._abuse_test_btn, self._abuse_test_label, self._abuse_msg_edit))
+        abuse_row = _make_key_row(abuse_configured, self.abuse_key_edit, self._abuse_test_btn, self._abuse_test_label, self._abuse_msg_edit,
+                                  configured_hint="leave blank to keep, or type a new key to replace")
 
         # Shodan (Phase 2)
         shodan_configured = settings.get("shodan_key_configured", False)
-        shodan_status_label = QLabel(
-            "✓ Configured  (leave blank to keep, or type a new key to replace)"
-            if shodan_configured else "✗ Not configured  (InternetDB free tier is always used)"
-        )
-        shodan_status_label.setStyleSheet(
-            "color: #37864a; font-size: 11px;" if shodan_configured
-            else "color: #888; font-size: 11px;"
-        )
-        self.shodan_key_edit = QLineEdit()
-        self.shodan_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.shodan_key_edit.setPlaceholderText(
-            "Leave blank to keep existing key" if shodan_configured
-            else "Optional — enables deep Shodan host lookups"
-        )
-        shodan_widget = _key_widget(shodan_status_label, self.shodan_key_edit)
+        self.shodan_key_edit = _make_key_edit(shodan_configured, placeholder_unconfigured="Optional — enables deep Shodan host lookups")
+        self._shodan_test_btn, self._shodan_test_label, self._shodan_msg_edit = \
+            _make_test_widgets()
+        self._shodan_test_btn.clicked.connect(lambda: self._run_test("shodan", self._shodan_test_btn, self._shodan_test_label, self._shodan_msg_edit))
+        shodan_row = _make_key_row(shodan_configured, self.shodan_key_edit, self._shodan_test_btn, self._shodan_test_label, self._shodan_msg_edit,
+                                   configured_hint="leave blank to keep, or type a new key to replace",
+                                   unconfigured_note="InternetDB free tier is always used")
 
-        keys_form.addRow("VirusTotal API key", vt_widget)
-        keys_form.addRow("AbuseIPDB API key", abuse_widget)
-        keys_form.addRow("Shodan API key", shodan_widget)
+        # urlscan.io
+        urlscan_configured = settings.get("urlscan_key_configured", False)
+        self.urlscan_key_edit = _make_key_edit(urlscan_configured, placeholder_unconfigured="Paste your urlscan.io API key here")
+        self._urlscan_test_btn, self._urlscan_test_label, self._urlscan_msg_edit = \
+            _make_test_widgets()
+        self._urlscan_test_btn.clicked.connect(lambda: self._run_test("urlscan", self._urlscan_test_btn, self._urlscan_test_label, self._urlscan_msg_edit))
+        urlscan_row = _make_key_row(urlscan_configured, self.urlscan_key_edit, self._urlscan_test_btn, self._urlscan_test_label, self._urlscan_msg_edit,
+                                    configured_hint="leave blank to keep, or type a new key to replace")
+
+        keys_form.addRow("VirusTotal API key", vt_row)
+        keys_form.addRow("AbuseIPDB API key", abuse_row)
+        keys_form.addRow("Shodan API key", shodan_row)
+        keys_form.addRow("urlscan.io API key", urlscan_row)
 
         # ── Privacy group ─────────────────────────────────────────────────
         privacy_group = QGroupBox("Privacy")
@@ -143,11 +143,11 @@ class SettingsDialog(QDialog):
         self.active_url_fetch_check = QCheckBox("Enable active URL fetching")
         self.active_url_fetch_check.setChecked(bool(settings.get("active_url_fetch", False)))
         privacy_warning = QLabel(
-            "⚠ Contacts the sender's servers from your IP address and may reveal "
+            "Contacts the sender's servers from your IP address and may reveal "
             "that the mailbox is monitored."
         )
         privacy_warning.setWordWrap(True)
-        privacy_warning.setStyleSheet("color: #c05000; font-size: 11px;")
+        privacy_warning.setStyleSheet(f"color: {Light.stage_failed_text}; font-size: 11px;")
         privacy_layout.addWidget(self.active_url_fetch_check)
         privacy_layout.addWidget(privacy_warning)
 
@@ -162,29 +162,20 @@ class SettingsDialog(QDialog):
         for p in _SANDBOX_PROVIDERS:
             label = {"": "— disabled —", "anyrun": "Any.run", "hybrid_analysis": "Hybrid Analysis"}.get(p, p)
             self.sandbox_provider_combo.addItem(label, p)
-        # Select current provider
         idx = self.sandbox_provider_combo.findData(current_provider)
         if idx >= 0:
             self.sandbox_provider_combo.setCurrentIndex(idx)
 
-        sandbox_key_status_label = QLabel(
-            "✓ Key configured  (leave blank to keep, or type a new key to replace)"
-            if sandbox_configured else "✗ No API key — required for detonation"
-        )
-        sandbox_key_status_label.setStyleSheet(
-            "color: #37864a; font-size: 11px;" if sandbox_configured
-            else "color: #c05000; font-size: 11px;"
-        )
-        self.sandbox_key_edit = QLineEdit()
-        self.sandbox_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.sandbox_key_edit.setPlaceholderText(
-            "Leave blank to keep existing key" if sandbox_configured
-            else "Paste sandbox API key here"
-        )
-        sandbox_key_widget = _key_widget(sandbox_key_status_label, self.sandbox_key_edit)
+        self.sandbox_key_edit = _make_key_edit(sandbox_configured, placeholder_unconfigured="Paste sandbox API key here")
+        self._sandbox_test_btn, self._sandbox_test_label, self._sandbox_msg_edit = \
+            _make_test_widgets()
+        self._sandbox_test_btn.clicked.connect(self._run_sandbox_test)
+        sandbox_key_row = _make_key_row(sandbox_configured, self.sandbox_key_edit, self._sandbox_test_btn, self._sandbox_test_label, self._sandbox_msg_edit,
+                                        configured_hint="leave blank to keep, or type a new key to replace",
+                                        unconfigured_note="required for detonation")
 
         sandbox_form.addRow("Provider", self.sandbox_provider_combo)
-        sandbox_form.addRow("API key", sandbox_key_widget)
+        sandbox_form.addRow("API key", sandbox_key_row)
 
         # ── Scoring weights group ─────────────────────────────────────────
         scoring_group = QGroupBox("Scoring weights")
@@ -255,6 +246,52 @@ class SettingsDialog(QDialog):
         outer_layout.addWidget(scroll)
         outer_layout.addWidget(buttons)
 
+    # ── Provider test dispatch ────────────────────────────────────────────────
+
+    def _run_test(
+        self,
+        provider: str,
+        btn: QPushButton,
+        status_lbl: QLabel,
+        msg_edit: QPlainTextEdit,
+    ) -> None:
+        """Fire the connection test off the UI thread via the controller's
+        run_async helper.  The controller reference is injected as
+        ``self._controller`` before exec() is called."""
+        if self._api_client is None:
+            return
+        btn.setEnabled(False)
+        _set_test_state(status_lbl, "testing")
+        msg_edit.setPlainText("")
+
+        from frontend.services.async_worker import run_async
+
+        def _on_result(result: dict) -> None:
+            state = "ok" if result.get("ok") else "failed"
+            _set_test_state(status_lbl, state)
+            msg_edit.setPlainText(result.get("message", ""))
+            btn.setEnabled(True)
+
+        def _on_error(err: object) -> None:
+            _set_test_state(status_lbl, "failed")
+            msg_edit.setPlainText(str(err))
+            btn.setEnabled(True)
+
+        run_async(
+            self._api_client.test_provider,
+            provider,
+            on_success=_on_result,
+            on_error=_on_error,
+        )
+
+    def _run_sandbox_test(self) -> None:
+        """Test whichever sandbox provider is currently selected in the combo."""
+        provider = self.sandbox_provider_combo.currentData() or ""
+        if provider not in ("anyrun", "hybrid_analysis"):
+            self._sandbox_msg_edit.setPlainText("Select a provider first.")
+            return
+        self._run_test(provider, self._sandbox_test_btn, self._sandbox_test_label, self._sandbox_msg_edit)
+
     # ── Payload helpers ───────────────────────────────────────────────────────
 
     @staticmethod
@@ -289,6 +326,8 @@ class SettingsDialog(QDialog):
             payload["abuseipdb_key"] = self.abuse_key_edit.text()
         if self.shodan_key_edit.text():
             payload["shodan_key"] = self.shodan_key_edit.text()
+        if self.urlscan_key_edit.text():
+            payload["urlscan_key"] = self.urlscan_key_edit.text()
         return payload
 
     def sandbox_payload(self) -> dict:
@@ -309,14 +348,85 @@ class SettingsDialog(QDialog):
         return self.active_url_fetch_check.isChecked()
 
 
-# ── Private helper ─────────────────────────────────────────────────────────────
+# ── Widget factories ──────────────────────────────────────────────────────────
 
-def _key_widget(status_label: QLabel, line_edit: QLineEdit) -> QWidget:
-    """Stack a status label above the key input in a compact widget."""
-    widget = QWidget()
-    layout = QVBoxLayout(widget)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(2)
-    layout.addWidget(status_label)
-    layout.addWidget(line_edit)
-    return widget
+def _make_key_edit(
+    configured: bool,
+    *,
+    placeholder_unconfigured: str = "Paste API key here",
+) -> QLineEdit:
+    edit = QLineEdit()
+    edit.setEchoMode(QLineEdit.EchoMode.Password)
+    edit.setPlaceholderText(
+        "Leave blank to keep existing key" if configured else placeholder_unconfigured
+    )
+    return edit
+
+
+def _make_test_widgets() -> tuple[QPushButton, QLabel, QPlainTextEdit]:
+    """Return (test_button, status_label, message_edit)."""
+    btn = QPushButton("Test")
+    btn.setFixedWidth(60)
+    btn.setToolTip("Check connectivity and API key validity")
+
+    lbl = QLabel("")
+    lbl.setFixedWidth(80)
+    lbl.setStyleSheet(f"font-size: 11px; color: {Light.text_muted};")
+
+    msg = QPlainTextEdit()
+    msg.setReadOnly(True)
+    msg.setMaximumHeight(40)
+    msg.setPlaceholderText("Test result will appear here")
+    msg.setStyleSheet(f"font-size: 11px; color: {Light.text_muted};")
+
+    return btn, lbl, msg
+
+
+def _make_key_row(
+    configured: bool,
+    key_edit: QLineEdit,
+    test_btn: QPushButton,
+    test_lbl: QLabel,
+    msg_edit: QPlainTextEdit,
+    *,
+    configured_hint: str = "",
+    unconfigured_note: str = "",
+) -> QWidget:
+    """Compose a full provider row: status note, [key field | Test | state], message box."""
+    container = QWidget()
+    vbox = QVBoxLayout(container)
+    vbox.setContentsMargins(0, 0, 0, 0)
+    vbox.setSpacing(3)
+
+    # Configured / not-configured note
+    if configured:
+        note = QLabel(f"Configured — {configured_hint}" if configured_hint else "Configured")
+        note.setStyleSheet(f"color: {Light.stage_done_text}; font-size: 11px;")
+    else:
+        note_text = "Not configured"
+        if unconfigured_note:
+            note_text += f" ({unconfigured_note})"
+        note = QLabel(note_text)
+        note.setStyleSheet(f"color: {Light.text_muted}; font-size: 11px;")
+    vbox.addWidget(note)
+
+    # Key field + Test button + test state label
+    hbox = QHBoxLayout()
+    hbox.setContentsMargins(0, 0, 0, 0)
+    hbox.setSpacing(6)
+    hbox.addWidget(key_edit, stretch=1)
+    hbox.addWidget(test_btn)
+    hbox.addWidget(test_lbl)
+    vbox.addLayout(hbox)
+
+    # Message area (plain text, no emoji)
+    vbox.addWidget(msg_edit)
+
+    return container
+
+
+def _set_test_state(lbl: QLabel, state: str) -> None:
+    """Update a test status label for the given state: idle/testing/ok/failed."""
+    text, color = _TEST_STATE.get(state, ("", Light.text_muted))
+    lbl.setText(text)
+    lbl.setStyleSheet(f"font-size: 11px; color: {color};")

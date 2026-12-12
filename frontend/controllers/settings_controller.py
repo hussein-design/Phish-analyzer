@@ -32,6 +32,7 @@ class SettingsController(BaseController):
 
     def _show_dialog(self, settings: dict) -> None:
         dialog = SettingsDialog(settings, parent=self.main_window)
+        dialog._api_client = self.api_client   # inject for Test buttons
         if dialog.exec():
             self._save_settings(dialog)
 
@@ -60,6 +61,9 @@ class SettingsController(BaseController):
         if "shodan_key" in keys:
             payload["shodan_key"] = keys["shodan_key"]
             logger.info("Settings save: shodan_key included in payload (len=%d)", len(keys["shodan_key"]))
+        if "urlscan_key" in keys:
+            payload["urlscan_key"] = keys["urlscan_key"]
+            logger.info("Settings save: urlscan_key included in payload (len=%d)", len(keys["urlscan_key"]))
 
         # Sandbox: always include provider (user may have changed it to disabled);
         # only include the API key when the user typed a new one.
